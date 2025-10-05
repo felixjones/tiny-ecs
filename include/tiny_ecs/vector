@@ -1,0 +1,670 @@
+#pragma once
+
+#include <cassert>
+#include <cstring>
+#include <type_traits>
+#include <algorithm>
+#include <compare>
+#include <cstddef>
+#include <cstdint>
+#include <limits>
+#include <memory>
+#include <utility>
+#include <iterator>
+#include <functional>
+
+namespace tiny_ecs {
+
+    template<class From, class To>
+    using copy_const = std::conditional_t<
+        std::is_const_v<std::remove_reference_t<std::remove_all_extents_t<From>>>,
+        std::add_const_t<To>,
+        std::remove_const_t<To>
+    >;
+
+    template<class From, class To>
+    using copy_volatile = std::conditional_t<
+        std::is_volatile_v<std::remove_reference_t<std::remove_all_extents_t<From>>>,
+        std::add_volatile_t<To>,
+        std::remove_volatile_t<To>
+    >;
+
+    template<class From, class To>
+    using copy_cv = copy_volatile<From, copy_const<From, To>>;
+
+    template<typename T, std::size_t StackBytes = sizeof(int) * 4>
+    struct alignas(int) vector {
+        using value_type = T;
+        using size_type = std::size_t;
+        using difference_type = std::ptrdiff_t;
+        using reference = value_type&;
+        using const_reference = const value_type&;
+        using pointer = value_type*;
+        using const_pointer = const value_type*;
+        using iterator = pointer;
+        using const_iterator = const_pointer;
+        using reverse_iterator = std::reverse_iterator<iterator>;
+        using const_reverse_iterator = std::reverse_iterator<const_iterator>;
+
+        constexpr vector() noexcept = default;
+
+        explicit vector(size_type count) {
+            uninitialized_allocate(count);
+            std::uninitialized_default_construct(begin(), end());
+            visit([count](auto&& hs) { hs.size = count; });
+        }
+
+        constexpr vector(size_type count, const T& value) {
+            uninitialized_allocate(count);
+            std::uninitialized_fill_n(begin(), end(), value);
+            visit([count](auto&& hs) { hs.size = count; });
+        }
+
+        template<class InputIt>
+        constexpr vector(InputIt first, InputIt last) {
+            const auto count = static_cast<size_type>(last - first);
+            uninitialized_allocate(count);
+            std::uninitialized_copy(first, last, begin());
+            visit([count](auto&& hs) { hs.size = count; });
+        }
+
+        constexpr vector(const vector& other) {
+            uninitialized_allocate(other.size());
+            std::uninitialized_copy(other.begin(), other.end(), begin());
+            visit([size = other.size()](auto&& hs) { hs.size = size; });
+        }
+
+        constexpr vector(vector&& other) noexcept {
+            swap(other);
+        }
+
+        explicit(false) vector(std::initializer_list<T> init) {
+            uninitialized_allocate(init.size());
+            std::uninitialized_copy(init.begin(), init.end(), begin());
+            visit([size = init.size()](auto&& hs) { hs.size = size; });
+        }
+
+        constexpr ~vector() {
+            uninitialize();
+            uninitialized_deallocate();
+        }
+
+        constexpr vector& operator=(const vector& other) {
+            if (this == &other) {
+                return *this;
+            }
+            uninitialize();
+            uninitialized_reserve(other.size());
+            std::uninitialized_copy(other.begin(), other.end(), begin());
+            visit([size = other.size()](auto&& hs) { hs.size = size; });
+            return *this;
+        }
+
+        constexpr vector& operator=(vector&& other) noexcept {
+            if (this == &other) {
+                return *this;
+            }
+            uninitialize();
+            uninitialized_deallocate();
+
+            if constexpr (!heap_only()) {
+                to_stack();
+            }
+            swap(other);
+            return *this;
+        }
+
+        constexpr vector& operator=(std::initializer_list<value_type> ilist) {
+            assign(ilist);
+            return *this;
+        }
+
+        constexpr void assign(const size_type count, const T& value) {
+            assert(count < max_size());
+            uninitialize();
+            uninitialized_reserve(count);
+            std::uninitialized_fill_n(begin(), count, value);
+            visit([count](auto&& hs) { hs.size = count; });
+        }
+
+        template<class InputIt>
+        constexpr void assign(InputIt first, InputIt last) {
+            const auto count = static_cast<size_type>(last - first);
+            assert(count < max_size());
+            uninitialize();
+            uninitialized_reserve(count);
+            std::uninitialized_copy(first, last, begin());
+            visit([count](auto&& hs) { hs.size = count; });
+        }
+
+        constexpr void assign(std::initializer_list<T> ilist) {
+            const auto count = ilist.size();
+            assert(count < max_size());
+            uninitialize();
+            uninitialized_reserve(count);
+            std::uninitialized_copy(ilist.begin(), ilist.end(), begin());
+            visit([count](auto&& hs) { hs.size = count; });
+        }
+
+        constexpr reference at(size_type index) {
+            assert(index < size());
+            return data()[index];
+        }
+
+        constexpr const_reference at(size_type index) const {
+            assert(index < size());
+            return data()[index];
+        }
+
+        constexpr reference operator[](size_type index) { return at(index); }
+        constexpr const_reference operator[](size_type index) const { return at(index); }
+        constexpr reference front() { assert(!empty()); return data()[0]; }
+        constexpr const_reference front() const { assert(!empty()); return data()[0]; }
+        constexpr reference back() { assert(!empty()); return data()[size() - 1]; }
+        constexpr const_reference back() const { assert(!empty()); return data()[size() - 1]; }
+
+        constexpr pointer data() noexcept {
+            if constexpr (heap_only()) {
+                return as_heap_unchecked()->data;
+            }
+            if (auto* h = as_heap()) {
+                return h->data;
+            }
+            return reinterpret_cast<pointer>(as_stack_unchecked()->storage.data);
+        }
+
+        constexpr const_pointer data() const noexcept {
+            if constexpr (heap_only()) {
+                return as_heap_unchecked()->data;
+            }
+            if (auto* h = as_heap()) {
+                return h->data;
+            }
+            return reinterpret_cast<const_pointer>(as_stack_unchecked()->storage.data);
+        }
+
+        constexpr iterator begin() noexcept { return data(); }
+        constexpr const_iterator begin() const noexcept { return data(); }
+        constexpr iterator end() noexcept {
+            if constexpr (heap_only()) {
+                auto* d = data();
+                return d ? d + size() : d;
+            }
+            return data() + size();
+        }
+        constexpr const_iterator end() const noexcept {
+            if constexpr (heap_only()) {
+                auto* d = data();
+                return d ? d + size() : d;
+            }
+            return data() + size();
+        }
+        constexpr reverse_iterator rbegin() noexcept { return reverse_iterator(end()); }
+        constexpr const_reverse_iterator rbegin() const noexcept { return const_reverse_iterator(end()); }
+        constexpr reverse_iterator rend() noexcept { return reverse_iterator(begin()); }
+        constexpr const_reverse_iterator rend() const noexcept { return const_reverse_iterator(begin()); }
+        constexpr const_iterator cbegin() const noexcept { return begin(); }
+        constexpr const_iterator cend() const noexcept { return end(); }
+        constexpr const_reverse_iterator crbegin() const noexcept { return rbegin(); }
+        constexpr const_reverse_iterator crend() const noexcept { return rend(); }
+
+        [[nodiscard]] constexpr bool empty() const noexcept {
+            return size() == 0;
+        }
+
+        [[nodiscard]] constexpr size_type size() const noexcept {
+            if constexpr (heap_only()) {
+                return as_heap_unchecked()->size;
+            }
+            return visit([](auto&& hs) static -> size_type { return hs.size; });
+        }
+
+        static consteval size_type max_size() { return std::numeric_limits<std::int16_t>::max(); }
+
+        constexpr void reserve(size_type count) {
+            assert(count < max_size());
+            if (count < capacity()) {
+                return;
+            }
+
+            auto* newData = static_cast<pointer>(::operator new[](sizeof(value_type) * count, std::align_val_t{alignof(value_type)}));
+
+            const auto s = size();
+            std::uninitialized_move_n(data(), s, newData);
+            uninitialize();
+            uninitialized_deallocate();
+
+            to_heap(count, s, newData);
+        }
+
+        [[nodiscard]] constexpr size_type capacity() const noexcept {
+            if constexpr (heap_only()) {
+                return as_heap_unchecked()->capacity;
+            }
+            if (auto* h = as_heap()) {
+                return h->capacity;
+            }
+            return stack::capacity();
+        }
+
+        constexpr void shrink_to_fit() {
+            if constexpr (heap_only()) {
+                auto* h = as_heap_unchecked();
+                const auto count = static_cast<size_type>(h->size);
+                if (count == h->capacity) { return; }
+                auto* newData = count ? static_cast<pointer>(::operator new[](sizeof(value_type) * count, std::align_val_t{alignof(value_type)})) : nullptr;
+                std::uninitialized_move_n(h->data, h->size, newData);
+                std::destroy_n(h->data, h->size);
+                ::operator delete[](h->data, std::align_val_t{alignof(value_type)});
+                h->capacity = count;
+                h->data = newData;
+                return;
+            }
+            if (auto* h = as_heap()) {
+                const auto count = static_cast<size_type>(h->size);
+                if (count == h->capacity) {
+                    return;
+                }
+
+                if (count <= stack::capacity()) {
+                    auto* oldData = h->data;
+                    to_stack(count);
+                    auto* dst = reinterpret_cast<pointer>(as_stack_unchecked()->storage.data);
+                    std::uninitialized_move_n(oldData, count, dst);
+                    std::destroy_n(oldData, count);
+                    ::operator delete[](oldData, std::align_val_t{alignof(value_type)});
+                    return;
+                }
+
+                auto* newData = static_cast<pointer>(::operator new[](sizeof(value_type) * count, std::align_val_t{alignof(value_type)}));
+                std::uninitialized_move_n(h->data, h->size, newData);
+                std::destroy_n(h->data, h->size);
+                ::operator delete[](h->data, std::align_val_t{alignof(value_type)});
+
+                h->capacity = count;
+                h->data = newData;
+            }
+        }
+
+        constexpr void clear() noexcept {
+            std::destroy(begin(), end());
+            visit([](auto&& hs) static { hs.size = 0; });
+        }
+
+        constexpr iterator insert(const_iterator pos, const T& value) {
+            assert(pos >= begin() && pos <= end() && size() < max_size());
+            const auto iter = shift(pos, 1);
+            std::construct_at(iter, value);
+            return iter;
+        }
+
+        constexpr iterator insert(const_iterator pos, T&& value) {
+            assert(pos >= begin() && pos <= end() && size() < max_size());
+            const auto iter = shift(pos, 1);
+            std::construct_at(iter, std::move(value));
+            return iter;
+        }
+
+        constexpr iterator insert(const_iterator pos, const size_type count, const T& value) {
+            assert(pos >= begin() && pos <= end() && size() + count <= max_size());
+            const auto iter = shift(pos, count);
+            std::uninitialized_fill_n(iter, count, value);
+            return iter;
+        }
+
+        template<class InputIt>
+        constexpr iterator insert(const_iterator pos, InputIt first, InputIt last) {
+            const auto count = static_cast<size_type>(last - first);
+            assert(pos >= begin() && pos <= end() && size() + count <= max_size());
+            const auto iter = shift(pos, count);
+            std::uninitialized_copy(first, last, iter);
+            return iter;
+        }
+
+        constexpr iterator insert(const_iterator pos, std::initializer_list<T> ilist) {
+            assert(pos >= begin() && pos <= end() && size() + ilist.size() <= max_size());
+            const auto iter = shift(pos, ilist.size());
+            std::uninitialized_copy(ilist.begin(), ilist.end(), iter);
+            return iter;
+        }
+
+        template<typename... Args>
+        constexpr iterator emplace(const_iterator pos, Args&&... args) {
+            assert(pos >= begin() && pos <= end() && size() < max_size());
+            const auto iter = shift(pos, 1);
+            std::construct_at(iter, std::forward<Args>(args)...);
+            return iter;
+        }
+
+        constexpr iterator erase(const_iterator pos) {
+            assert(pos >= begin() && pos <= end());
+            const auto iter = const_cast<iterator>(pos);
+            if (iter < end()) [[likely]] {
+                std::move(iter + 1, end(), iter);
+                visit([](auto&& hs) static { hs.size -= 1; });
+                std::destroy_at(end());
+            }
+            return iter;
+        }
+
+        constexpr iterator erase(const_iterator first, const_iterator last) {
+            assert(first <= end() && last >= begin() && first <= last);
+            const auto iter = const_cast<iterator>(first);
+            if (last != end()) {
+                std::move(last, cend(), iter);
+                const auto count = static_cast<size_type>(cend() - last);
+                std::destroy(iter + count, end());
+            } else {
+                std::destroy(iter, end());
+            }
+            visit([count = static_cast<size_type>(last - first)](auto&& hs) { hs.size -= count; });
+            return iter;
+        }
+
+        constexpr void push_back(const T& value) {
+            assert(size() < max_size());
+            const auto count = size() + 1;
+            if (count > capacity()) {
+                uninitialized_resize(count);
+            }
+            std::construct_at(end(), value);
+            visit([count](auto&& hs) { hs.size = count; });
+        }
+
+        constexpr void push_back(T&& value) {
+            assert(size() < max_size());
+            const auto count = size() + 1;
+            if (count > capacity()) {
+                uninitialized_resize(count);
+            }
+            std::construct_at(end(), std::move(value));
+            visit([count](auto&& hs) { hs.size = count; });
+        }
+
+        template<typename... Args>
+        constexpr reference emplace_back(Args&&... args) {
+            assert(size() < max_size());
+            const auto count = size() + 1;
+            if (count > capacity()) {
+                uninitialized_resize(count);
+            }
+            const auto iter = end();
+            std::construct_at(iter, std::forward<Args>(args)...);
+            visit([count](auto&& hs) { hs.size = count; });
+            return *iter;
+        }
+
+        constexpr void pop_back() {
+            assert(!empty());
+            visit([](auto&& hs) static { hs.size -= 1; });
+            std::destroy_at(end());
+        }
+
+        constexpr void resize(const size_type count) {
+            assert(count < max_size());
+            if (count < size()) {
+                std::destroy(begin() + count, end());
+            } else if (count > size()) {
+                if (count > capacity()) {
+                    uninitialized_resize(count);
+                }
+                std::uninitialized_default_construct(end(), begin() + count);
+            }
+            visit([count](auto&& hs) { hs.size = count; });
+        }
+
+        constexpr void swap(vector& other) noexcept {
+            std::swap_ranges(std::begin(m_data), std::end(m_data), std::begin(other.m_data));
+        }
+
+        friend auto operator<=>(const vector& lhs, const vector& rhs) {
+            if (const auto cmp = lhs.size() <=> rhs.size(); cmp != 0) { return cmp; }
+            return std::lexicographical_compare_three_way(lhs.begin(), lhs.end(), rhs.begin(), rhs.end());
+        }
+
+        friend bool operator==(const vector& lhs, const vector& rhs) {
+            if (lhs.size() != rhs.size()) { return false; }
+            return std::equal(lhs.begin(), lhs.end(), rhs.begin());
+        }
+    private:
+        static consteval size_type stack_static_capacity() { return (StackBytes - sizeof(std::uint8_t)) / sizeof(T); }
+
+        static consteval bool heap_only() { return stack_static_capacity() == 0; }
+
+        constexpr iterator shift(const_iterator pos, size_type count) noexcept {
+            if (size() + count > capacity()) {
+                const auto newCapacity = size() + count;
+                auto* newData = static_cast<pointer>(::operator new[](sizeof(value_type) * newCapacity, std::align_val_t{alignof(value_type)}));
+
+                const auto iter = newData + (pos - cbegin());
+                std::uninitialized_move(cbegin(), pos, newData);
+                std::uninitialized_move(pos, cend(), iter + count);
+                uninitialize();
+
+                to_heap(newCapacity, newCapacity, newData);
+                return iter;
+            }
+
+            const auto iter = const_cast<iterator>(pos);
+            const auto toMove = std::min<size_type>(static_cast<size_type>(end() - iter), count);
+            if (toMove > 0) {
+                std::uninitialized_move(end() - toMove, end(), end() + (count - toMove));
+                std::destroy(end() - toMove, end());
+                std::move_backward(iter, end() - toMove, end());
+            }
+            visit([count](auto&& hs) { hs.size += count; });
+            return iter;
+        }
+
+        void uninitialized_allocate(size_type count) {
+            if constexpr (heap_only()) {
+                pointer newData = nullptr;
+                if (count) {
+                    newData = static_cast<pointer>(::operator new[](sizeof(value_type) * count, std::align_val_t{alignof(value_type)}));
+                }
+                to_heap(count, 0, newData);
+                return;
+            }
+            if (count > stack::max_size()) {
+                assert(count <= heap::max_size());
+
+                to_heap(
+                    count,
+                    0,
+                    static_cast<pointer>(::operator new[](sizeof(value_type) * count, std::align_val_t{alignof(value_type)}))
+                );
+            } else {
+                to_stack();
+            }
+        }
+
+        void uninitialize() {
+            std::destroy(begin(), end());
+        }
+
+        void uninitialized_deallocate() {
+            if constexpr (heap_only()) {
+                auto* h = as_heap_unchecked();
+                if (h->data) {
+                    ::operator delete[](h->data, std::align_val_t{alignof(value_type)});
+                }
+                return;
+            }
+            if (auto* h = as_heap()) {
+                ::operator delete[](h->data, std::align_val_t{alignof(value_type)});
+            }
+        }
+
+        void uninitialized_reserve(size_type count) {
+            if constexpr (heap_only()) {
+                if (count <= capacity()) { return; }
+                uninitialized_deallocate();
+                uninitialized_allocate(count);
+                return;
+            }
+            if (count <= capacity()) {
+                return;
+            }
+
+            uninitialized_deallocate();
+            if (count > stack::max_size()) {
+                assert(count <= heap::max_size());
+                uninitialized_allocate(count);
+            } else {
+                to_stack();
+            }
+        }
+
+        void uninitialized_resize(const size_type count) {
+            if (auto* h = as_heap()) {
+                if (count < h->size) {
+                    std::destroy(h->data + count, h->data + h->size);
+                } else if (count > h->size) {
+                    auto* newData = static_cast<pointer>(::operator new[](sizeof(value_type) * count, std::align_val_t{alignof(value_type)}));
+                    std::uninitialized_move_n(h->data, h->size, newData); // Move old data into new data
+                    uninitialize();
+                    uninitialized_deallocate();
+                    h->capacity = count;
+                    h->data = newData;
+                }
+            } else if (count > stack::capacity()) {
+                auto* newData = static_cast<pointer>(::operator new[](sizeof(value_type) * count, std::align_val_t{alignof(value_type)}));
+                // We know we are in the stack variant here; avoid re-checks
+                auto* s = as_stack_unchecked();
+                const auto ssz = static_cast<size_type>(s->size);
+                auto* src = reinterpret_cast<pointer>(s->storage.data);
+                std::uninitialized_move_n(src, ssz, newData); // Move old data into new data
+                std::destroy_n(src, ssz);
+                to_heap(count, ssz, newData);
+            }
+        }
+
+        struct heap_flag {
+            bool is_heap : 1;
+        };
+
+        [[nodiscard, gnu::always_inline]] bool is_heap() const noexcept {
+            if constexpr (heap_only()) { return true; }
+            return __builtin_launder(reinterpret_cast<const heap_flag*>(this))->is_heap;
+        }
+
+        struct stack {
+            // Compile-time hint: if stack capacity is zero, this vector is heap-only
+            static consteval size_type stack_static_capacity() { return (StackBytes - sizeof(std::uint8_t)) / sizeof(T); }
+            static consteval bool heap_only() { return stack_static_capacity() == 0; }
+
+            static consteval size_type max_size() { return (StackBytes - sizeof(std::uint8_t)) / sizeof(T); }
+            static consteval size_type capacity() { return max_size(); }
+
+            //static_assert(capacity() >= 1, "Type too large for stack storage");
+            static_assert(sizeof(T) * capacity() + sizeof(std::uint8_t) <= StackBytes, "Stack storage would exceed size limit");
+
+            bool is_heap : 1 = false;
+            std::uint8_t size : 7 = 0;
+
+            struct aligned_storage {
+                alignas(T) std::byte data[sizeof(T) * capacity()]{};
+            } storage;
+        };
+
+        [[nodiscard, gnu::always_inline]] inline stack* as_stack_unchecked() noexcept {
+            return __builtin_launder(reinterpret_cast<stack*>(this));
+        }
+
+        [[nodiscard, gnu::always_inline]] inline const stack* as_stack_unchecked() const noexcept {
+            return __builtin_launder(reinterpret_cast<const stack*>(this));
+        }
+
+        [[nodiscard]] stack* as_stack() noexcept {
+            if constexpr (heap_only()) {
+                return nullptr;
+            }
+            if (is_heap()) {
+                return nullptr;
+            }
+            return as_stack_unchecked();
+        }
+
+        [[nodiscard]] const stack* as_stack() const noexcept {
+            if constexpr (heap_only()) {
+                return nullptr;
+            }
+            if (is_heap()) {
+                return nullptr;
+            }
+            return as_stack_unchecked();
+        }
+
+        struct heap {
+            static consteval size_type max_size() { return std::numeric_limits<std::int16_t>::max(); }
+
+            bool is_heap : 1 = true;
+            std::uint16_t capacity : 15 = 0;
+            std::uint16_t size = 0;
+            pointer data = nullptr;
+        };
+
+        [[nodiscard, gnu::always_inline]] inline heap* as_heap_unchecked() noexcept {
+            return __builtin_launder(reinterpret_cast<heap*>(this));
+        }
+
+        [[nodiscard, gnu::always_inline]] inline const heap* as_heap_unchecked() const noexcept {
+            return __builtin_launder(reinterpret_cast<const heap*>(this));
+        }
+
+        [[nodiscard]] heap* as_heap() noexcept {
+            if constexpr (heap_only()) {
+                return as_heap_unchecked();
+            }
+            if (!is_heap()) {
+                return nullptr;
+            }
+            return as_heap_unchecked();
+        }
+
+        [[nodiscard]] const heap* as_heap() const noexcept {
+            if constexpr (heap_only()) {
+                return as_heap_unchecked();
+            }
+            if (!is_heap()) {
+                return nullptr;
+            }
+            return as_heap_unchecked();
+        }
+
+        template<typename Function>
+        decltype(auto) visit(Function&& function) {
+            if constexpr (heap_only()) {
+                return std::invoke(std::forward<Function>(function), *as_heap_unchecked());
+            }
+            if (auto* h = as_heap()) {
+                return std::invoke(std::forward<Function>(function), *h);
+            }
+            return std::invoke(std::forward<Function>(function), *as_stack_unchecked());
+        }
+
+        template<typename Function>
+        decltype(auto) visit(Function&& function) const {
+            if constexpr (heap_only()) {
+                return std::invoke(std::forward<Function>(function), *as_heap_unchecked());
+            }
+            if (auto* h = as_heap()) {
+                return std::invoke(std::forward<Function>(function), *h);
+            }
+            return std::invoke(std::forward<Function>(function), *as_stack_unchecked());
+        }
+
+        template<typename... Args>
+        stack& to_stack(Args&&... args) {
+            return *std::construct_at(as_stack_unchecked(), false, std::forward<Args>(args)...);
+        }
+
+        template<typename... Args>
+        heap& to_heap(Args&&... args) {
+            return *std::construct_at(as_heap_unchecked(), true, std::forward<Args>(args)...);
+        }
+
+        std::byte m_data[StackBytes]{};
+    };
+
+}

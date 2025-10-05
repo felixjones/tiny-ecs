@@ -1,0 +1,116 @@
+#pragma once
+
+#include <tiny_ecs/population>
+#include <tiny_ecs/sparse_vector>
+#include <tiny_ecs/bits/registry.hpp>
+
+#include <tiny_ecs/tuple>
+#include <type_traits>
+#include <utility>
+
+namespace tiny_ecs {
+
+    struct entity {
+        std::uint32_t id;
+    };
+
+    template<std::size_t SizeHint, typename... Components>
+    struct registry {
+        template<typename T>
+        using component_storage = sparse_vector<T, SizeHint>;
+
+        // Minimal: check if a type is one of the registered Components...
+        template<typename T>
+        static consteval bool is_registered_component() {
+            return bits::is_one_of_v<T, Components...>;
+        }
+
+        constexpr auto create() {
+            return next_entity_id();
+        }
+
+        template<typename Component, typename... Args>
+        constexpr void add(entity entity, Args&&... args) {
+            static_assert(is_registered_component<Component>(), "Component not registered in this registry");
+            tiny_ecs::get<component_storage<Component>>(m_components).emplace(
+                tiny_ecs::get<component_storage<Component>>(m_components).cbegin() + entity.id,
+                std::forward<Args>(args)...
+            );
+        }
+
+        template<typename... Cs, typename... Args>
+        constexpr entity emplace(Args&&... args) {
+            static_assert(sizeof...(Cs) > 0, "registry::emplace requires at least one component type");
+            static_assert((is_registered_component<Cs>() && ...), "Component not registered in this registry");
+            auto e = next_entity_id();
+            emplace_components_variadic<0, Cs...>(e, std::forward<Args>(args)...);
+            return e;
+        }
+
+        template<typename... Cs>
+        constexpr auto view() {
+            static_assert((is_registered_component<std::remove_cv_t<Cs>>() && ...), "Component not registered in this registry");
+            if constexpr (sizeof...(Cs) == 1) {
+                using C0 = tiny_ecs::tuple_element_t<0, tiny_ecs::tuple<Cs...>>;
+                auto&& ref = storage_ref_for<C0>();
+                return enumerate_data(ref);
+            } else {
+                return enumerate_intersection(storage_ref_for<Cs>()...);
+            }
+        }
+    private:
+        // Helper: select const/non-const storage reference based on C's cv-qualification
+        template<typename C>
+        constexpr auto storage_ref_for() -> std::conditional_t<
+            std::is_const_v<C>,
+            const component_storage<std::remove_cv_t<C>>& ,
+            component_storage<std::remove_cv_t<C>>&
+        > {
+            using Base = std::remove_cv_t<C>;
+            auto& s = tiny_ecs::get<component_storage<Base>>(m_components);
+            if constexpr (std::is_const_v<C>) {
+                return static_cast<const component_storage<Base>&>(s);
+            }
+            return static_cast<component_storage<Base>&>(s);
+        }
+
+        // Overload to continue recursion by passing the entire original args again and selecting tail indices
+        template<std::size_t Offset, typename CHead, typename... CTail, typename... Args>
+        constexpr void emplace_components_variadic(entity e, Args&&... args) {
+            static_assert(is_registered_component<CHead>(), "Component not registered in this registry");
+
+            auto tup = tiny_ecs::forward_as_tuple(std::forward<Args>(args)...);
+
+            constexpr std::size_t total = sizeof...(Args);
+            static_assert(Offset <= total, "Internal emplace offset overflow");
+            constexpr std::size_t remaining = total - Offset;
+
+            constexpr std::size_t k = bits::greedy_k_finder<CHead, Offset, decltype(tup), remaining>::value;
+
+            auto& storage = tiny_ecs::get<component_storage<CHead>>(m_components);
+            bits::forward_select(
+                [&](auto&&... selected) constexpr {
+                    storage.emplace(storage.cbegin() + e.id, std::forward<decltype(selected)>(selected)...);
+                },
+                decltype(bits::make_offset_index_sequence<Offset>(std::make_index_sequence<k>{})){},
+                std::forward<Args>(args)...
+            );
+
+            if constexpr (sizeof...(CTail) > 0) {
+                emplace_components_variadic<Offset + k, CTail...>(e, std::forward<Args>(args)...);
+            } else {
+                static_assert(Offset + k == sizeof...(Args), "registry::emplace received unused arguments");
+            }
+        }
+
+        constexpr auto next_entity_id() {
+            const auto idx = first_zero(m_populated);
+            m_populated[idx] = true;
+            return entity{static_cast<std::uint32_t>(idx)};
+        }
+
+        population<SizeHint> m_populated{};
+        tiny_ecs::tuple<component_storage<Components>...> m_components{};
+    };
+
+}

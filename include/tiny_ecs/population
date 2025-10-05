@@ -1,0 +1,843 @@
+#pragma once
+
+#include <bit>
+#include <cstdint>
+#include <limits>
+#include <algorithm>
+#include <compare>
+#include <initializer_list>
+#include <iterator>
+#include <type_traits>
+
+#include <tiny_ecs/bits/sparse_vector_concept.hpp>
+#include <tiny_ecs/vector>
+
+namespace tiny_ecs {
+
+    namespace bits {
+        template<std::size_t>
+        struct population_enumerator;
+
+        template<typename, std::size_t, bool>
+        struct sparse_vector_enumerator;
+
+        template<typename, std::size_t, bool>
+        struct sparse_vector_span_enumerator;
+
+        template<SparseVector...>
+        struct sparse_vector_intersection_enumerator;
+    }
+
+    template<std::size_t SizeHint = std::numeric_limits<std::uint32_t>::max()>
+    struct population {
+        static_assert(SizeHint > 0, "SizeHint must be positive");
+    private:
+        struct run {
+            [[nodiscard]] constexpr std::size_t offset() const noexcept { return m_offset; }
+
+            [[nodiscard]] constexpr std::size_t length() const noexcept { return m_length + 1; }
+
+            template<std::size_t I>
+            constexpr auto get() const noexcept {
+                static_assert(I < 2, "Index out of bounds");
+                if constexpr (I == 0) {
+                    return offset();
+                }
+                if constexpr (I == 1) {
+                    return length();
+                }
+            }
+        private:
+            friend population;
+
+            static constexpr auto capacity = std::bit_ceil(static_cast<unsigned>(std::bit_width(std::max(4u, SizeHint))));
+            static_assert(capacity == 4 || capacity == 8 || capacity == 16 || capacity == 32);
+
+            using storage_type = std::conditional_t<capacity == 4 || capacity == 8, std::uint8_t, std::conditional_t<capacity == 16, std::uint16_t, std::uint32_t>>;
+
+            explicit(false) constexpr run(const std::size_t offset = 0, const std::size_t length = 1) noexcept : m_offset(static_cast<storage_type>(offset)), m_length(static_cast<storage_type>(length - 1)) {}
+
+            storage_type m_offset : capacity = 0;
+            storage_type m_length : capacity = 0;
+        };
+        static_assert(sizeof(run) * 4 == sizeof(run[4]));
+    public:
+        using value_type = bool;
+        using size_type = typename run::storage_type;
+        using difference_type = std::ptrdiff_t;
+        using const_reference = bool;
+
+        constexpr population() noexcept = default;
+
+        constexpr explicit population(size_type count) noexcept : m_runs{run(0, count)} {}
+
+        constexpr population(size_type offset, size_type count) noexcept : m_runs{run(offset, count)} {}
+
+        template<class InputIt>
+        constexpr population(InputIt first, InputIt last) {
+            assign(first, last);
+        }
+
+        constexpr population(const population& other) noexcept = default;
+
+        constexpr population(population&& other) noexcept = default;
+
+        constexpr population(std::initializer_list<bool> init) noexcept : population(init.begin(), init.end()) {}
+
+        constexpr ~population() noexcept = default;
+
+        constexpr population& operator=(const population& other) noexcept = default;
+
+        constexpr population& operator=(population&& other) noexcept = default;
+
+        constexpr population& operator=(const std::initializer_list<bool>& ilist) noexcept {
+            assign(ilist);
+            return *this;
+        }
+
+        constexpr void assign(size_type count) noexcept {
+            m_runs = {run(0, count)};
+        }
+
+        constexpr void assign(size_type offset, size_type count) noexcept {
+            m_runs = {run(offset, count)};
+        }
+
+        template<class InputIt>
+        constexpr void assign(InputIt first, InputIt last) noexcept {
+            m_runs.clear();
+            size_type offset = 0;
+            size_type count = 0;
+            while (first != last) {
+                if (*first) {
+                    ++count;
+                } else if (count) {
+                    m_runs.push_back(run(offset, count));
+                    offset = 1;
+                    count = 0;
+                } else {
+                    ++offset;
+                }
+                ++first;
+            }
+            if (count) {
+                m_runs.push_back(run(offset, count));
+            }
+        }
+
+        constexpr void assign(std::initializer_list<bool> ilist) noexcept {
+            assign(ilist.begin(), ilist.end());
+        }
+
+        struct reference {
+            constexpr reference(const reference&) = default;
+            constexpr ~reference() noexcept = default;
+
+            constexpr reference& operator=(const bool x) noexcept {
+                auto iter = m_owner.m_runs.cbegin();
+                std::size_t offset = 0;
+                for (; iter != m_owner.m_runs.cend(); ++iter) {
+                    offset += iter->offset();
+                    const auto end = offset + iter->length();
+                    if (m_pos >= offset && m_pos < end) {
+                        if (!x) {
+                            m_owner.unset_at(iter, m_pos - offset);
+                        }
+                        return *this;
+                    }
+                    if (end >= m_pos) {
+                        break;
+                    }
+                    offset = end;
+                }
+                if (x) {
+                    m_owner.set_at(iter, m_pos - offset);
+                }
+                return *this;
+            }
+
+            constexpr reference& operator=(const reference&) noexcept = default;
+
+            explicit(false) constexpr operator bool() const noexcept {
+                return std::as_const(m_owner).at(m_pos);
+            }
+
+            constexpr void flip() noexcept {
+                auto iter = m_owner.m_runs.cbegin();
+                std::size_t offset = 0;
+                for (; iter != m_owner.m_runs.cend(); ++iter) {
+                    offset += iter->offset();
+                    const auto end = offset + iter->length();
+                    if (m_pos >= offset && m_pos < end) {
+                        m_owner.unset_at(iter, m_pos - offset);
+                        return;
+                    }
+                    if (end >= m_pos) {
+                        break;
+                    }
+                    offset = end;
+                }
+                m_owner.set_at(iter, m_pos - offset);
+            }
+        private:
+            friend population;
+            template<bool> friend struct iterator;
+
+            constexpr reference(population& owner, size_type pos) noexcept : m_owner{owner}, m_pos{pos} {}
+
+            population& m_owner;
+            size_type m_pos;
+        };
+
+        constexpr reference at(size_type pos) noexcept {
+            return reference(*this, pos);
+        }
+
+        constexpr const_reference at(size_type pos) const noexcept {
+            auto iter = m_runs.cbegin();
+            std::size_t offset = 0;
+            do {
+                offset += iter->offset();
+                const auto end = offset + iter->length();
+                ++iter;
+                if (pos >= offset && pos < end) {
+                    return true;
+                }
+                offset = end;
+            } while (offset < pos);
+            return false;
+        }
+
+        constexpr reference operator[](size_type index) {
+            return at(index);
+        }
+        constexpr const_reference operator[](size_type index) const {
+            return at(index);
+        }
+
+        constexpr reference front() noexcept {
+            if (empty()) {
+                return false;
+            }
+            return {*this, 0};
+        }
+
+        constexpr const_reference front() const noexcept {
+            if (empty()) {
+                return false;
+            }
+            return m_runs.front().offset() == 0;
+        }
+    private:
+        template<bool IsConst>
+        struct shared_iterator {
+            using iterator_category = std::random_access_iterator_tag;
+            using value_type = bool;
+            using difference_type = std::ptrdiff_t;
+            using pointer = std::conditional_t<IsConst, const bool*, void>;
+            using reference = std::conditional_t<IsConst, bool, population::reference>;
+
+            constexpr auto operator*() const noexcept -> reference {
+                if constexpr (IsConst) {
+                    return m_owner.at(m_pos);
+                } else {
+                    return reference{m_owner, m_pos};
+                }
+            }
+
+            shared_iterator& operator++() noexcept {
+                ++m_pos;
+                return *this;
+            }
+
+            shared_iterator operator++(int) noexcept {
+                shared_iterator tmp = *this;
+                ++(*this);
+                return tmp;
+            }
+
+            shared_iterator& operator--() noexcept {
+                --m_pos;
+                return *this;
+            }
+
+            shared_iterator operator--(int) noexcept {
+                shared_iterator tmp = *this;
+                --(*this);
+                return tmp;
+            }
+
+            shared_iterator& operator+=(difference_type n) noexcept {
+                m_pos += n;
+                return *this;
+            }
+
+            shared_iterator operator+(difference_type n) noexcept {
+                return shared_iterator(m_owner, m_pos + n);
+            }
+
+            shared_iterator& operator-=(difference_type n) noexcept {
+                m_pos -= n;
+                return *this;
+            }
+
+            shared_iterator operator-(difference_type n) noexcept {
+                return shared_iterator(m_owner, m_pos - n);
+            }
+
+            constexpr auto operator[](size_type n) const noexcept -> reference {
+                if constexpr (IsConst) {
+                    return m_owner.at(m_pos + n);
+                } else {
+                    return reference{m_owner, m_pos + n};
+                }
+            }
+
+            template<bool Other>
+            bool operator==(const shared_iterator<Other>& other) const noexcept {
+                return m_pos == other.m_pos;
+            }
+
+            template<bool Other>
+            bool operator!=(const shared_iterator<Other>& other) const noexcept {
+                return !(*this == other);
+            }
+        private:
+            friend population;
+
+            using owner_type = std::conditional_t<IsConst, const population&, population&>;
+
+            constexpr shared_iterator(owner_type& owner, size_type pos = 0) noexcept : m_owner{owner}, m_pos(pos) {}
+
+            owner_type m_owner;
+            size_type m_pos;
+        };
+    public:
+        using iterator = shared_iterator<false>;
+        using const_iterator = shared_iterator<true>;
+
+        constexpr iterator begin() noexcept {
+            return iterator(*this);
+        }
+
+        constexpr const_iterator begin() const noexcept {
+            return const_iterator(*this);
+        }
+
+        constexpr const_iterator cbegin() const noexcept {
+            return const_iterator(*this);
+        }
+
+        constexpr iterator end() noexcept {
+            return iterator(*this, size());
+        }
+
+        constexpr const_iterator end() const noexcept {
+            return const_iterator(*this, size());
+        }
+
+        constexpr const_iterator cend() const noexcept {
+            return const_iterator(*this, size());
+        }
+
+        [[nodiscard]] constexpr bool empty() const noexcept {
+            return m_runs.empty();
+        }
+
+        [[nodiscard]] constexpr size_type count() const noexcept {
+            size_type count = 0;
+            for (const auto& run : m_runs) {
+                count += run.length();
+            }
+            return count;
+        }
+
+        constexpr void clear() noexcept {
+            m_runs.clear();
+        }
+
+        constexpr iterator insert(const_iterator pos, const bool value) noexcept {
+            return insert(pos, 1, value);
+        }
+
+        constexpr iterator insert(const_iterator pos, const size_type count, const bool value) noexcept {
+            auto iter = m_runs.begin();
+            if (iter == m_runs.end()) {
+                if (value) {
+                    m_runs.push_back(run(pos.m_pos, count));
+                }
+                return iterator(*this, pos.m_pos);
+            }
+            std::size_t offset = 0;
+            for (; iter != m_runs.cend(); ++iter) {
+                offset += iter->offset();
+                const auto end = offset + iter->length();
+                if (pos.m_pos >= offset && pos.m_pos < end) {
+                    // Inserting into the middle?
+                    if (value) {
+                        iter->m_length += count;
+                    } else {
+                        // Split into two runs
+                        const std::size_t lhsLength = pos.m_pos - offset;
+                        const std::size_t lhsOffset = iter->offset();
+                        iter->m_offset = count;
+                        iter->m_length -= lhsLength;
+                        if (lhsLength) {
+                            m_runs.insert(iter, run(lhsOffset, lhsLength));
+                        }
+                    }
+                    return iterator(*this, pos.m_pos);
+                }
+                if (end >= pos.m_pos) {
+                    break;
+                }
+                offset = end;
+            }
+            if (value) {
+                if (offset > pos.m_pos) {
+                    // Insert new run, update offset
+                    const auto lhsOffset = iter->m_offset;
+                    iter->m_offset = offset - pos.m_pos;
+                    m_runs.insert(iter, run(lhsOffset - iter->m_offset, count));
+                } else {
+                    // Point back offset, update length
+                    iter->m_length += count;
+                }
+            } else {
+                if (offset > pos.m_pos) {
+                    iter->m_offset += count;
+                } else if (pos != cend()) {
+                    // Point back offset
+                    (iter + 1)->m_offset += count;
+                }
+            }
+            return iterator(*this, pos.m_pos);
+        }
+
+        template<class InputIt>
+        constexpr iterator insert(const_iterator pos, InputIt first, InputIt last) {
+            auto iter = pos;
+            size_type offset = 0;
+            size_type length = 0;
+
+            if (pos == cend()) {
+                for (; first != last; ++first) {
+                    if (*first) {
+                        length += 1;
+                    } else {
+                        if (length) {
+                            if (!offset) {
+                                m_runs.back().m_length += length;
+                            } else {
+                                m_runs.push_back(run(offset, length));
+                            }
+                            offset = 0;
+                            length = 0;
+                        }
+                        offset += 1;
+                    }
+                }
+                if (length) {
+                    if (!offset) {
+                        m_runs.back().m_length += length;
+                    } else {
+                        m_runs.push_back(run(offset, length));
+                    }
+                }
+                return iterator(*this, pos.m_pos);
+            }
+
+            for (; first != last; ++first) {
+                if (*first) {
+                    length += 1;
+                } else {
+                    if (length) {
+                        if (offset) {
+                            insert(iter, offset, false);
+                            iter += offset;
+                            offset = 0;
+                        }
+                        insert(iter, length, true);
+                        iter += length;
+                        length = 0;
+                    }
+                    offset += 1;
+                }
+            }
+            if (length) {
+                if (offset) {
+                    insert(iter, offset, false);
+                    iter += offset;
+                }
+                insert(iter, length, true);
+            }
+            return iterator(*this, pos.m_pos);
+        }
+
+        constexpr iterator insert(const_iterator pos, std::initializer_list<bool> ilist) {
+            return insert(pos, ilist.begin(), ilist.end());
+        }
+
+        constexpr iterator erase(const_iterator pos) {
+            auto iter = m_runs.begin();
+            std::size_t offset = 0;
+            for (; iter != m_runs.cend(); ++iter) {
+                offset += iter->offset();
+                const auto end = offset + iter->length();
+                if (pos.m_pos >= offset && pos.m_pos < end) {
+                    // Erasing from the middle
+                    if (iter->m_length) {
+                        iter->m_length -= 1;
+                    } else {
+                        const auto lhsOffset = iter->m_offset;
+                        auto next = m_runs.erase(iter);
+                        if (next != m_runs.end()) {
+                            next->m_offset += lhsOffset;
+                        }
+                    }
+                    return iterator(*this, pos.m_pos);
+                }
+                if (end >= pos.m_pos) {
+                    break;
+                }
+                offset = end;
+            }
+            if (offset > pos.m_pos) {
+                if (iter->m_length) {
+                    iter->m_length -= 1;
+                } else {
+                    const auto lhsOffset = iter->m_offset;
+                    auto next = m_runs.erase(iter);
+                    if (next != m_runs.end()) {
+                        next->m_offset += lhsOffset;
+                    }
+                }
+            } else if (pos != cend()) {
+                // Point back offset
+                auto next = iter + 1;
+                next->m_offset -= 1;
+                if (!next->m_offset) {
+                    // Merge
+                    iter->m_length += next->m_length;
+                    m_runs.erase(next);
+                }
+            }
+            return iterator(*this, pos.m_pos);
+        }
+
+        constexpr iterator erase(const_iterator first, const_iterator last) noexcept {
+            const auto startPos = first.m_pos;
+            const auto endPos = last.m_pos;
+            if (startPos >= endPos) {
+                return iterator(*this, startPos);
+            }
+
+            // Find start run
+            auto startRun = m_runs.begin();
+            size_type startLength = 0;
+            for (; startRun != m_runs.end(); ++startRun) {
+                const auto zeros = startRun->offset();
+                const auto ones = startRun->length();
+                if (startLength + zeros + ones > startPos) {
+                    break;
+                }
+                startLength += zeros + ones;
+            }
+
+            const auto startOffset = startPos - startLength;
+            const auto runZeros = startRun->offset();
+            const auto runOnes = startRun->length();
+
+            // Find end run
+            auto endRun = startRun;
+            auto endLength = startLength;
+            for (; endRun != m_runs.end(); ++endRun) {
+                const auto zeros = endRun->offset();
+                const auto ones = endRun->length();
+                if (endLength + zeros + ones > endPos) {
+                    break;
+                }
+                endLength += zeros + ones;
+            }
+
+            const auto endOffset = endPos - endLength;
+            const auto endZeros = endRun->offset();
+            const auto endOnes = endRun->length();
+
+            bool hasPrefix = false, hasSuffix = false;
+            run prefixRun, suffixRun;
+
+            if (startOffset > runZeros) {
+                prefixRun = run(runZeros, startOffset - runZeros);
+                hasPrefix = true;
+            }
+
+            if (endOffset < endZeros) {
+                suffixRun = run(endZeros - endOffset, endOnes);
+                hasSuffix = true;
+            } else {
+                const auto suffixLength = endOnes - (endOffset - endZeros);
+                if (suffixLength > 0) {
+                    suffixRun = run(0, suffixLength);
+                    hasSuffix = true;
+                }
+            }
+
+            auto eraseEnd = endRun;
+            if (eraseEnd != m_runs.end()) {
+                ++eraseEnd;
+            }
+
+            auto insertIter = m_runs.erase(startRun, eraseEnd);
+            auto prefixIterator = m_runs.end();
+            auto suffixIterator = m_runs.end();
+            if (hasPrefix) {
+                prefixIterator = m_runs.insert(insertIter, prefixRun);
+                insertIter = prefixIterator + 1;
+            }
+            if (hasSuffix) {
+                suffixIterator = m_runs.insert(insertIter, suffixRun);
+            }
+
+            // Merge adjacent prefix and suffix
+            if (hasPrefix && hasSuffix && suffixIterator->offset() == 0) {
+                const auto combined = prefixIterator->length() + suffixIterator->length();
+                *prefixIterator = run(prefixIterator->offset(), combined);
+                m_runs.erase(suffixIterator);
+            }
+
+            return iterator(*this, startPos);
+         }
+
+        constexpr void push_back() noexcept {
+            if (m_runs.empty()) {
+                m_runs.push_back(run());
+            } else {
+                m_runs.back().m_length += 1;
+            }
+        }
+
+        constexpr void pop_back() noexcept {
+            if (m_runs.empty()) {
+                return;
+            }
+            auto& last_run = m_runs.back();
+            if (last_run.length() > 1) {
+                last_run.m_length -= 1;
+            } else {
+                m_runs.pop_back();
+            }
+        }
+
+        constexpr void swap(population& other) noexcept {
+            using std::swap;
+            swap(m_runs, other.m_runs);
+        }
+
+        constexpr bool operator==(const population& other) const noexcept {
+            if (m_runs.size() != other.m_runs.size()) {
+                return false;
+            }
+            for (std::size_t i = 0; i < m_runs.size(); ++i) {
+                if (m_runs[i] != other.m_runs[i]) {
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        constexpr std::strong_ordering operator<=>(const population& other) const noexcept {
+            if (m_runs.size() != other.m_runs.size()) {
+                return m_runs.size() <=> other.m_runs.size();
+            }
+            for (std::size_t i = 0; i < m_runs.size(); ++i) {
+                if (auto cmp = m_runs[i] <=> other.m_runs[i]; cmp != 0) {
+                    return cmp;
+                }
+            }
+            return std::strong_ordering::equal;
+        }
+    private:
+        constexpr size_type size() const noexcept {
+            std::size_t size = 0;
+            for (const auto& run : m_runs) {
+                size += run.offset();
+                size += run.length();
+            }
+            return static_cast<size_type>(size);
+        }
+
+        constexpr void set_at(typename vector<run>::const_iterator base, int offset) noexcept {
+            // Case 1: Offset is beyond the last run
+            if (base == m_runs.cend()) {
+                m_runs.push_back(run(offset));
+                return;
+            }
+
+            auto iter = m_runs.begin() + (base - m_runs.cbegin());
+            const std::size_t run_offset = iter->offset();
+            const std::size_t run_length = iter->length();
+
+            // Case 2: Offset is before the run
+            if (offset < 0) {
+                // assert(base == m_runs.cbegin());
+                const auto newoff = -offset - 1;
+                if (!newoff) {
+                    iter->m_offset -= 1;
+                    iter->m_length += 1;
+                } else {
+                    iter->m_offset = -offset - 1;
+                    m_runs.insert(iter, run(run_offset + offset));
+                }
+                return;
+            }
+
+            auto next_iter = iter + 1;
+
+            // Case 3: Inserting onto the end of a previous run
+            if (next_iter == m_runs.cend()) {
+                *iter = run(run_offset, run_length + 1);
+                return;
+            }
+
+            // From here, both `iter` and `next_iter` are guaranteed to be valid and not the end iterator
+            // assert(iter != m_runs.cend() && next_iter != m_runs.cend());
+
+            // Case 4: Merging two runs
+            if (next_iter->offset() == 1) {
+                *iter = run(run_offset, run_length + 1 + next_iter->length());
+                m_runs.erase(next_iter);
+                return;
+            }
+
+            // Case 5: Merging left
+            *iter = run(run_offset, run_length + 1);
+            next_iter->m_offset -= 1;
+        }
+
+        constexpr void unset_at(typename vector<run>::const_iterator base, size_type offset) noexcept {
+            auto iter = m_runs.begin() + (base - m_runs.cbegin());
+            const std::size_t run_offset = iter->offset();
+            const std::size_t run_length = iter->length();
+            auto next_iter = iter + 1;
+
+            // Case 1: Single element run - remove it and add its offset to next run
+            if (run_length == 1) {
+                const std::size_t removed_offset = run_offset;
+                iter = m_runs.erase(iter);
+
+                if (iter != m_runs.end()) {
+                    *iter = run(iter->offset() + removed_offset + 1, iter->length());
+                }
+                return;
+            }
+
+            // Case 2: Removing first element of run
+            if (offset == 0) {
+                if (run_length - 1 == 0) {
+                    // New length would be 0 - remove the run entirely
+                    iter = m_runs.erase(iter);
+                    // No need to adjust next run's offset since we're just moving the start position
+                } else {
+                    *iter = run(run_offset + 1, run_length - 1);
+                }
+                return;
+            }
+
+            // Case 3: Removing last element of run
+            if (offset == run_length - 1) {
+                *iter = run(run_offset, run_length - 1);
+
+                // Adjust next run's offset to account for the new gap
+                if (next_iter != m_runs.end()) {
+                    *next_iter = run(next_iter->offset() + 1, next_iter->length());
+                }
+                return;
+            }
+
+            // Case 4: Removing from middle of run - split into two runs
+            const std::size_t first_part_length = offset;
+            const std::size_t second_part_length = run_length - offset - 1;
+            const std::size_t gap_size = 1;
+
+            *iter = run(run_offset, first_part_length);
+            iter = m_runs.insert(iter + 1, run(1, second_part_length));
+        }
+
+        vector<run> m_runs;
+
+        template<std::size_t>
+        friend struct bits::population_enumerator;
+
+        template<std::size_t Sz>
+        friend constexpr std::size_t ones_up_to(const population<Sz>& pop, std::size_t pos) noexcept;
+
+        template<std::size_t Sz>
+        friend constexpr std::size_t first_zero(const population<Sz>& pop) noexcept;
+
+        template<std::size_t Sz>
+        friend constexpr std::size_t size(const population<Sz>& pop) noexcept;
+
+        template<typename, std::size_t, bool>
+        friend struct bits::sparse_vector_enumerator;
+
+        template<typename, std::size_t, bool>
+        friend struct bits::sparse_vector_span_enumerator;
+
+        template<SparseVector...>
+        friend struct bits::sparse_vector_intersection_enumerator;
+    };
+
+    template<std::size_t SizeHint>
+    constexpr std::size_t ones_up_to(const population<SizeHint>& pop, std::size_t pos) noexcept {
+        std::size_t count = 0;
+        std::size_t index = 0;
+
+        for (const auto& run : pop.m_runs) {
+            const auto offset = run.offset();
+            const auto length = run.length();
+            const auto run_start = index + offset;
+            const auto run_end = run_start + length;
+
+            if (pos < run_start) {
+                // Position is in a gap before this run
+                return static_cast<std::size_t>(-1);
+            }
+
+            if (pos < run_end) {
+                // Position is within this run
+                return count + (pos - run_start);
+            }
+
+            count += length;
+            index = run_end;
+        }
+
+        return static_cast<std::size_t>(-1);
+    }
+
+    template<std::size_t SizeHint>
+    constexpr std::size_t size(const population<SizeHint>& pop) noexcept {
+        return pop.size();
+    }
+
+    template<std::size_t SizeHint>
+    constexpr std::size_t first_zero(const population<SizeHint>& pop) noexcept {
+        if (pop.m_runs.empty()) {
+            return 0;
+        }
+        return pop.m_runs.front().length();
+    }
+
+}
+
+#include <tiny_ecs/bits/population_enumerator.hpp>
+
+namespace tiny_ecs {
+
+    template<std::size_t SizeHint>
+    constexpr auto enumerate(const population<SizeHint>& pop) noexcept {
+        return bits::population_enumerator<SizeHint>(pop);
+    }
+
+}

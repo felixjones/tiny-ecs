@@ -1,0 +1,351 @@
+#pragma once
+
+#include <cassert>
+#include <cstddef>
+#include <cstdint>
+#include <initializer_list>
+#include <iterator>
+#include <limits>
+#include <span>
+#include <type_traits>
+#include <utility>
+
+#include <tiny_ecs/bits/sparse_vector_concept.hpp>
+#include <tiny_ecs/population>
+#include <tiny_ecs/vector>
+
+namespace tiny_ecs {
+
+    struct nullopt {};
+
+    namespace bits {
+        template<typename, std::size_t, bool>
+        struct sparse_vector_enumerator;
+
+        template<typename, std::size_t, bool>
+        struct sparse_vector_span_enumerator;
+
+        template<SparseVector...>
+        struct sparse_vector_intersection_enumerator;
+    }
+
+    template<typename T, std::size_t SizeHint = std::numeric_limits<std::uint32_t>::max()>
+    struct sparse_vector {
+        using value_type = T;
+        using size_type = std::size_t;
+        using difference_type = std::ptrdiff_t;
+
+        constexpr sparse_vector() noexcept = default;
+
+        explicit constexpr sparse_vector(size_type count) : m_population(count), m_data(count) {}
+
+        constexpr sparse_vector(size_type count, const T& value) : m_population(count), m_data(count, value) {}
+
+        template<class InputIt>
+        constexpr sparse_vector(InputIt first, InputIt last) : m_population(static_cast<size_type>(last - first)), m_data(first, last) {}
+
+        constexpr sparse_vector(const sparse_vector& other) : m_population(other.m_population), m_data(other.m_data) {}
+
+        constexpr sparse_vector(sparse_vector&& other) noexcept : m_population(std::move(other.m_population)), m_data(std::move(other.m_data)) {}
+
+        constexpr sparse_vector(std::initializer_list<T> init) : m_population(init.size()), m_data(init) {}
+
+        constexpr ~sparse_vector() noexcept = default;
+
+        constexpr sparse_vector& operator=(const sparse_vector& other) {
+            if (this != &other) {
+                m_population = other.m_population;
+                m_data = other.m_data;
+            }
+            return *this;
+        }
+
+        constexpr sparse_vector& operator=(sparse_vector&& other) noexcept {
+            if (this != &other) {
+                m_population = std::move(other.m_population);
+                m_data = std::move(other.m_data);
+            }
+            return *this;
+        }
+
+        constexpr sparse_vector& operator=(const std::initializer_list<T>& ilist) {
+            m_population.assign(ilist.size());
+            m_data = ilist;
+            return *this;
+        }
+
+        constexpr void assign(size_type count, const T& value) {
+            m_population.assign(count);
+            m_data.assign(count, value);
+        }
+
+        template<class InputIt>
+        constexpr void assign(InputIt first, InputIt last) {
+            m_population.assign(static_cast<size_type>(last - first));
+            m_data.assign(first, last);
+        }
+
+        constexpr void assign(std::initializer_list<T> ilist) {
+            m_population.assign(ilist.size());
+            m_data.assign(ilist);
+        }
+
+        template<bool IsConst>
+        struct shared_reference {
+            constexpr shared_reference(const shared_reference&) = default;
+            constexpr ~shared_reference() noexcept = default;
+
+            explicit(true) constexpr operator bool() const noexcept {
+                const auto real = ones_up_to(m_owner.m_population, m_pos);
+                return real != static_cast<size_type>(-1);
+            }
+
+            constexpr bool operator!() const noexcept {
+                const auto real = ones_up_to(m_owner.m_population, m_pos);
+                return real == static_cast<size_type>(-1);
+            }
+
+            constexpr auto operator*() noexcept -> std::conditional_t<IsConst, const T&, T&> {
+                const auto real = ones_up_to(m_owner.m_population, m_pos);
+                assert(real != static_cast<size_type>(-1));
+                return m_owner.m_data.at(real);
+            }
+
+            constexpr const T& operator*() const noexcept {
+                const auto real = ones_up_to(m_owner.m_population, m_pos);
+                assert(real != static_cast<size_type>(-1));
+                return m_owner.m_data.at(real);
+            }
+
+            constexpr shared_reference& operator=(nullopt) noexcept {
+                m_owner.m_data.erase(m_owner.m_data.cbegin() + ones_up_to(m_owner.m_population, m_pos));
+                m_owner.m_population.at(m_pos) = false;
+                return *this;
+            }
+
+            constexpr shared_reference& operator=(const T& x) noexcept {
+                auto real = ones_up_to(m_owner.m_population, m_pos);
+                if (real != static_cast<size_type>(-1)) {
+                    m_owner.m_data.at(real) = x;
+                } else {
+                    m_owner.m_population.at(m_pos) = true;
+                    real = ones_up_to(m_owner.m_population, m_pos);
+                    m_owner.m_data.insert(m_owner.m_data.cbegin() + real, x);
+                }
+                return *this;
+            }
+
+            constexpr shared_reference& operator=(T&& x) noexcept {
+                auto real = ones_up_to(m_owner.m_population, m_pos);
+                if (real != static_cast<size_type>(-1)) {
+                    m_owner.m_data.at(real) = std::move(x);
+                } else {
+                    m_owner.m_population.at(m_pos) = true;
+                    real = ones_up_to(m_owner.m_population, m_pos);
+                    m_owner.m_data.insert(m_owner.m_data.cbegin() + real, std::move(x));
+                }
+                return *this;
+            }
+
+            constexpr shared_reference& operator=(const shared_reference&) noexcept = default;
+
+            constexpr bool operator==(nullopt) const noexcept {
+                const auto real = ones_up_to(m_owner.m_population, m_pos);
+                return real == static_cast<size_type>(-1);
+            }
+        private:
+            friend sparse_vector;
+
+            using owner_type = std::conditional_t<IsConst, const sparse_vector&, sparse_vector&>;
+
+            constexpr shared_reference(owner_type owner, size_type pos) noexcept : m_owner{owner}, m_pos{pos} {}
+
+            owner_type m_owner;
+            size_type m_pos;
+        };
+
+        using reference = shared_reference<false>;
+        using const_reference = shared_reference<true>;
+
+        constexpr reference at(size_type pos) noexcept {
+            return reference(*this, pos);
+        }
+
+        constexpr const_reference at(size_type pos) const {
+            return const_reference(*this, pos);
+        }
+
+        constexpr reference operator[](size_type pos) noexcept { return at(pos); }
+        constexpr const_reference operator[](size_type pos) const { return at(pos); }
+
+        constexpr T* data() noexcept { return m_data.data(); }
+        constexpr const T* data() const noexcept { return m_data.data(); }
+
+        template<bool IsConst>
+        struct shared_iterator {
+            using iterator_category = std::random_access_iterator_tag;
+            using value_type = T;
+            using difference_type = std::ptrdiff_t;
+            using reference = std::conditional_t<IsConst, sparse_vector::const_reference, sparse_vector::reference>;
+
+            constexpr decltype(auto) operator*() noexcept { return m_owner.at(m_pos); }
+            constexpr decltype(auto) operator*() const noexcept { return m_owner.at(m_pos); }
+
+            shared_iterator& operator++() noexcept { ++m_pos; return *this; }
+            shared_iterator operator++(int) noexcept { shared_iterator tmp = *this; ++(*this); return tmp; }
+            shared_iterator& operator--() noexcept { --m_pos; return *this; }
+            shared_iterator operator--(int) noexcept { shared_iterator tmp = *this; --(*this); return tmp; }
+            shared_iterator& operator+=(difference_type n) noexcept { m_pos += n; return *this; }
+            shared_iterator operator+(difference_type n) noexcept { return shared_iterator(m_owner, m_pos + n); }
+            shared_iterator& operator-=(difference_type n) noexcept { m_pos -= n; return *this; }
+            shared_iterator operator-(difference_type n) noexcept { return shared_iterator(m_owner, m_pos - n); }
+
+            constexpr auto operator[](size_type n) const noexcept -> reference {
+                if constexpr (IsConst) { return m_owner.at(m_pos + n); } else { return reference{m_owner, m_pos + n}; }
+            }
+
+            template<bool Other>
+            bool operator==(const shared_iterator<Other>& other) const noexcept { return m_pos == other.m_pos; }
+            template<bool Other>
+            bool operator!=(const shared_iterator<Other>& other) const noexcept { return !(*this == other); }
+        private:
+            friend sparse_vector;
+            using owner_type = std::conditional_t<IsConst, const sparse_vector&, sparse_vector&>;
+            constexpr shared_iterator(owner_type owner, size_type pos = 0) noexcept : m_owner{owner}, m_pos{pos} {}
+            owner_type m_owner;
+            size_type m_pos;
+        };
+
+        using iterator = shared_iterator<false>;
+        using const_iterator = shared_iterator<true>;
+
+        constexpr iterator begin() noexcept { return iterator(*this); }
+        constexpr const_iterator begin() const noexcept { return const_iterator(*this); }
+        constexpr const_iterator cbegin() const noexcept { return const_iterator(*this); }
+        constexpr iterator end() noexcept { return iterator(*this, size()); }
+        constexpr const_iterator end() const noexcept { return const_iterator(*this, size()); }
+        constexpr const_iterator cend() const noexcept { return const_iterator(*this, size()); }
+
+        constexpr bool empty() const { return m_data.empty(); }
+        constexpr size_type size() const { return tiny_ecs::size(m_population); }
+        constexpr size_type max_size() const { return m_population.max_size(); }
+        constexpr void reserve(size_type new_cap) { m_data.reserve(new_cap); }
+        constexpr size_type count() const { return m_data.size(); }
+        constexpr void clear() noexcept { m_population.clear(); m_data.clear(); }
+
+        constexpr iterator insert(const_iterator pos, const T& value) {
+            const auto idx = pos.m_pos;
+            auto popPos = m_population.cbegin();
+            popPos += static_cast<difference_type>(idx);
+            m_population.insert(popPos, true);
+            const auto dataIndex = ones_up_to(m_population, idx);
+            assert(dataIndex != static_cast<size_type>(-1));
+            m_data.insert(m_data.cbegin() + static_cast<difference_type>(dataIndex), value);
+            return iterator(*this, idx);
+        }
+
+        constexpr iterator insert(const_iterator pos, T&& value) {
+            const auto idx = pos.m_pos;
+            auto popPos = m_population.cbegin();
+            popPos += static_cast<difference_type>(idx);
+            m_population.insert(popPos, true);
+            const auto dataIndex = ones_up_to(m_population, idx);
+            assert(dataIndex != static_cast<size_type>(-1));
+            m_data.insert(m_data.cbegin() + static_cast<difference_type>(dataIndex), std::move(value));
+            return iterator(*this, idx);
+        }
+
+        constexpr iterator insert(const_iterator pos, size_type count, const T& value) {
+            if (count == 0) {
+                return iterator(*this, pos.m_pos);
+            }
+            const auto idx = pos.m_pos;
+            auto popPos = m_population.cbegin();
+            popPos += static_cast<difference_type>(idx);
+            m_population.insert(popPos, count, true);
+            const auto dataIndex = ones_up_to(m_population, idx);
+            assert(dataIndex != static_cast<size_type>(-1));
+            m_data.insert(m_data.cbegin() + static_cast<difference_type>(dataIndex), count, value);
+            return iterator(*this, idx);
+        }
+
+        template<class InputIt>
+        constexpr iterator insert(const_iterator pos, InputIt first, InputIt last) {
+            const auto count = static_cast<size_type>(last - first);
+            if (count == 0) {
+                return iterator(*this, pos.m_pos);
+            }
+            const auto idx = pos.m_pos;
+            auto popPos = m_population.cbegin();
+            popPos += static_cast<difference_type>(idx);
+            m_population.insert(popPos, count, true);
+            const auto dataIndex = ones_up_to(m_population, idx);
+            assert(dataIndex != static_cast<size_type>(-1));
+            m_data.insert(m_data.cbegin() + static_cast<difference_type>(dataIndex), first, last);
+            return iterator(*this, idx);
+        }
+
+        constexpr iterator insert(const_iterator pos, std::initializer_list<T> ilist) {
+            return insert(pos, ilist.begin(), ilist.end());
+        }
+
+        template<typename... Args>
+        constexpr iterator emplace(const_iterator pos, Args&&... args) {
+            const auto idx = pos.m_pos;
+            auto popPos = m_population.cbegin();
+            popPos += static_cast<difference_type>(idx);
+            m_population.insert(popPos, true);
+            const auto dataIndex = ones_up_to(m_population, idx);
+            //assert(dataIndex != static_cast<size_type>(-1));
+            m_data.emplace(m_data.cbegin() + static_cast<difference_type>(dataIndex), std::forward<Args>(args)...);
+            return iterator(*this, idx);
+        }
+    private:
+        population<SizeHint> m_population{};
+        vector<T> m_data{};
+
+        template<typename, std::size_t, bool>
+        friend struct bits::sparse_vector_enumerator;
+        template<typename, std::size_t, bool>
+        friend struct bits::sparse_vector_span_enumerator;
+        template<SparseVector...>
+        friend struct bits::sparse_vector_intersection_enumerator;
+    };
+
+    template<typename T, std::size_t N>
+    struct is_sparse_vector<sparse_vector<T, N>> : std::true_type {};
+
+}
+
+#include <tiny_ecs/bits/sparse_vector_enumerator.hpp>
+#include <tiny_ecs/bits/sparse_vector_intersection_enumerator.hpp>
+#include <tiny_ecs/bits/sparse_vector_span_enumerator.hpp>
+
+namespace tiny_ecs {
+
+    template<typename T, std::size_t SizeHint>
+    constexpr auto enumerate(sparse_vector<T, SizeHint>& sv) noexcept {
+        return bits::sparse_vector_enumerator<T, SizeHint, false>(sv);
+    }
+
+    template<typename T, std::size_t SizeHint>
+    constexpr auto enumerate(const sparse_vector<T, SizeHint>& sv) noexcept {
+        return bits::sparse_vector_enumerator<T, SizeHint, true>(sv);
+    }
+
+    template<typename T, std::size_t SizeHint>
+    constexpr auto enumerate_data(sparse_vector<T, SizeHint>& sv) noexcept {
+        return bits::sparse_vector_span_enumerator<T, SizeHint, false>(sv);
+    }
+
+    template<typename T, std::size_t SizeHint>
+    constexpr auto enumerate_data(const sparse_vector<T, SizeHint>& sv) noexcept {
+        return bits::sparse_vector_span_enumerator<T, SizeHint, true>(sv);
+    }
+
+    template<SparseVector... Vectors>
+    constexpr auto enumerate_intersection(Vectors&... sv) noexcept {
+        return bits::sparse_vector_intersection_enumerator{sv...};
+    }
+
+}

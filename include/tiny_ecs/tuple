@@ -1,0 +1,144 @@
+#pragma once
+
+#include <type_traits>
+#include <utility>
+#include <cstddef>
+
+#include <tiny_ecs/bits/tuple.hpp>
+
+namespace tiny_ecs {
+
+// Forward declaration (already in bits), restate for completeness
+template<class... Ts>
+struct tuple;
+
+// tuple_size
+template<class T>
+struct tuple_size;
+
+template<class... Ts>
+struct tuple_size<tuple<Ts...>> : std::integral_constant<std::size_t, sizeof...(Ts)> {};
+
+template<class T>
+inline constexpr std::size_t tuple_size_v = tuple_size<T>::value;
+
+// tuple_element
+template<std::size_t I, class T>
+struct tuple_element;
+
+template<std::size_t I, class Head, class... Tail>
+struct tuple_element<I, tuple<Head, Tail...>> : tuple_element<I - 1, tuple<Tail...>> {};
+
+template<class Head, class... Tail>
+struct tuple_element<0, tuple<Head, Tail...>> { using type = Head; };
+
+template<std::size_t I, class T>
+using tuple_element_t = typename tuple_element<I, T>::type;
+
+// tuple definition
+template<class... Ts>
+struct tuple : bits::make_impl_t<Ts...> {
+    using base = bits::make_impl_t<Ts...>;
+    using base::base;
+    constexpr tuple() requires (std::is_default_constructible_v<Ts> && ...) = default;
+};
+
+// get by index
+template<std::size_t I, class... Ts>
+[[gnu::always_inline]] constexpr decltype(auto) get(tuple<Ts...>& t) noexcept { return bits::get_ref<I>(t); }
+
+template<std::size_t I, class... Ts>
+[[gnu::always_inline]] constexpr decltype(auto) get(const tuple<Ts...>& t) noexcept { return bits::get_ref<I>(t); }
+
+template<std::size_t I, class... Ts>
+[[gnu::always_inline]] constexpr decltype(auto) get(tuple<Ts...>&& t) noexcept { return bits::get_ref<I>(static_cast<tuple<Ts...>&&>(t)); }
+
+template<std::size_t I, class... Ts>
+[[gnu::always_inline]] constexpr decltype(auto) get(const tuple<Ts...>&& t) noexcept { return bits::get_ref<I>(static_cast<const tuple<Ts...>&&>(t)); }
+
+// get by type
+template<class T, class... Ts>
+[[gnu::always_inline]] constexpr T& get(tuple<Ts...>& t) noexcept {
+    constexpr std::size_t I = bits::get_type_index_helper<T, Ts...>::idx;
+    return get<I>(t);
+}
+
+template<class T, class... Ts>
+[[gnu::always_inline]] constexpr const T& get(const tuple<Ts...>& t) noexcept {
+    constexpr std::size_t I = bits::get_type_index_helper<T, Ts...>::idx;
+    return get<I>(t);
+}
+
+template<class T, class... Ts>
+[[gnu::always_inline]] constexpr T&& get(tuple<Ts...>&& t) noexcept {
+    constexpr std::size_t I = bits::get_type_index_helper<T, Ts...>::idx;
+    return get<I>(static_cast<tuple<Ts...>&&>(t));
+}
+
+template<class T, class... Ts>
+[[gnu::always_inline]] constexpr const T&& get(const tuple<Ts...>&& t) noexcept {
+    constexpr std::size_t I = bits::get_type_index_helper<T, Ts...>::idx;
+    return get<I>(static_cast<const tuple<Ts...>&&>(t));
+}
+
+// make_tuple (decays)
+template<class... Ts>
+[[gnu::always_inline]] constexpr auto make_tuple(Ts&&... ts) {
+    return tuple<std::decay_t<Ts>...>(static_cast<Ts&&>(ts)...);
+}
+
+// forward_as_tuple (forwarding references)
+template<class... Ts>
+[[gnu::always_inline]] constexpr auto forward_as_tuple(Ts&&... ts) noexcept {
+    return tuple<Ts&&...>(static_cast<Ts&&>(ts)...);
+}
+
+// apply
+template<class F, class Tuple>
+[[gnu::always_inline]] constexpr decltype(auto) apply(F&& f, Tuple&& t) {
+    return bits::apply_impl(static_cast<F&&>(f), static_cast<Tuple&&>(t), std::make_index_sequence<tuple_size_v<std::remove_reference_t<Tuple>>>{});
+}
+
+// tuple_cat
+template<class... T0s, class... T1s>
+[[gnu::always_inline]] constexpr auto tuple_cat(const tuple<T0s...>& a, const tuple<T1s...>& b) {
+    return tuple_cat(tuple<T0s...>(a), tuple<T1s...>(b));
+}
+
+template<class... T0s, class... T1s>
+[[gnu::always_inline]] constexpr auto tuple_cat(tuple<T0s...>& a, tuple<T1s...>& b) {
+    return tuple_cat(static_cast<const tuple<T0s...>&>(a), static_cast<const tuple<T1s...>&>(b));
+}
+
+template<class... T0s, class... T1s>
+[[gnu::always_inline]] constexpr auto tuple_cat(tuple<T0s...>&& a, tuple<T1s...>&& b) {
+    return bits::apply_impl(
+        [&b](auto&&... x) {
+            return bits::apply_impl(
+                [&](auto&&... y) {
+                    return tiny_ecs::make_tuple(static_cast<decltype(x)>(x)..., static_cast<decltype(y)>(y)...);
+                },
+                static_cast<tuple<T1s...>&&>(b),
+                std::make_index_sequence<sizeof...(T1s)>{}
+            );
+        },
+        static_cast<tuple<T0s...>&&>(a),
+        std::make_index_sequence<sizeof...(T0s)>{}
+    );
+}
+
+// Overload for more than two tuples
+template<class T0, class T1, class T2, class... Rest>
+[[gnu::always_inline]] constexpr auto tuple_cat(T0&& t0, T1&& t1, T2&& t2, Rest&&... rest) {
+    return tuple_cat(tuple_cat(static_cast<T0&&>(t0), static_cast<T1&&>(t1)), static_cast<T2&&>(t2), static_cast<Rest&&>(rest)...);
+}
+
+} // namespace tiny_ecs
+
+namespace std {
+    template<class... Ts>
+    struct tuple_size<tiny_ecs::tuple<Ts...>> : std::integral_constant<std::size_t, sizeof...(Ts)> {};
+
+    template<std::size_t I, class... Ts>
+    struct tuple_element<I, tiny_ecs::tuple<Ts...>> { using type = tiny_ecs::tuple_element_t<I, tiny_ecs::tuple<Ts...>>; };
+}
